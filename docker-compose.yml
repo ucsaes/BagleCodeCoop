@@ -1,0 +1,106 @@
+services:
+  # 1. 데이터 저장소 (Source)
+  mongodb:
+    image: mongo:latest
+    container_name: de-mongo
+    ports:
+      - "27017:27017"
+    volumes:
+      - ./data/mongo_db:/data/db
+    restart: always
+
+  # 2. 오브젝트 스토리지 (Data Lake)
+  minio:
+    image: minio/minio
+    container_name: de-minio
+    ports:
+      - "9090:9000" # API 접속용
+      - "9091:9001" # 웹 관리 UI용
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    volumes:
+      - ./data/minio_data:/data
+    command: server /data --console-address ":9001" # 자동으로 MinIO서버 시작
+    restart: always
+
+  # 3. 분산 처리 엔진 (Compute - Master)
+  spark-master:
+    image: bitnamilegacy/spark:3.5.0
+    container_name: de-spark-master
+    environment:
+      - SPARK_MODE=master
+      - SPARK_RPC_AUTHENTICATION_ENABLED=no
+    ports:
+      - "7077:7077" # 통신용
+    volumes:
+      - ./scripts:/opt/bitnami/spark/scripts
+    restart: always
+
+  # 4. 분산 처리 엔진 (Compute - Worker)
+  spark-worker:
+    image: bitnamilegacy/spark:3.5.0
+    container_name: de-spark-worker
+    environment:
+      - SPARK_MODE=worker
+      - SPARK_MASTER_URL=spark://spark-master:7077
+      - SPARK_RPC_AUTHENTICATION_ENABLED=no
+    depends_on:
+      - spark-master
+    volumes:
+      - ./scripts:/opt/bitnami/spark/scripts
+    restart: always
+
+  # 5. 분석 및 개발 환경 (PySpark Driver)
+  jupyter:
+    image: jupyter/pyspark-notebook:spark-3.5.0
+    container_name: de-jupyter
+    user: root
+    ports:
+      - "8888:8888"
+    environment:
+      - JUPYTER_ENABLE_LAB=yes
+      - PYSPARK_PYTHON=python3
+      - PYSPARK_DRIVER_PYTHON=python3
+      - SPARK_MASTER=spark://spark-master:7077
+    volumes:
+      - ./notebooks:/home/jovyan/work
+      - ./scripts:/home/jovyan/scripts
+    networks:
+      - default
+
+  # 6. 오케스트레이션을 위한 airflow
+  airflow:
+    image: apache/airflow:2.7.1
+    container_name: de-airflow
+    user: root # 스크립트 실행 권한을 위해 root 권한 부여
+    environment:
+      - AIRFLOW__CORE__EXECUTOR=LocalExecutor
+      - AIRFLOW__DATABASE__SQL_ALCHEMY_CONN=postgresql+psycopg2://airflow:airflow@airflow-db/airflow
+      - AIRFLOW__CORE__LOAD_EXAMPLES=False # 예제 DAG 로드 안함
+    volumes:
+      - ./dags:/opt/airflow/dags
+      - ./scripts:/home/jovyan/scripts
+    ports:
+      - "8080:8080"
+    # [수정] DB 초기화 및 웹서버/스케줄러 동시 실행 명령 추가
+    command: >
+      bash -c "airflow db init && airflow users create --username admin --firstname admin --lastname admin --role Admin --email admin@example.com --password admin && (airflow webserver & airflow scheduler)"
+    networks:
+      - default
+    depends_on:
+      - airflow-db
+
+  airflow-db:
+    image: postgres:13
+    container_name: de-airflow-db
+    environment:
+      - POSTGRES_USER=airflow
+      - POSTGRES_PASSWORD=airflow
+      - POSTGRES_DB=airflow
+    networks:
+      - default # 네트워크 명시적 추가
+
+networks:
+  default:
+    name: de-network # 서로 컨테이너 이름을 도메인처럼 사용하여 접근 가능
